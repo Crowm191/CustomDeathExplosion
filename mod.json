@@ -21,12 +21,12 @@
 		"files": [
 			"resources/*.ogg"
 		]
-	},
+	}
 	"tags": [
 		"customization",
-		"cosmetic",
 		"interface"
 	],
+	
 	"links": {
 		"source": "https://github.com/Crowm191/CustomDeathExplosion"
 	}
