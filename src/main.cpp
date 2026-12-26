@@ -607,4 +607,570 @@ void importFile(sfs::path const& source, MediaKind kind) {
 }
 
 void pickMedia(MediaKind kind) {
-    ensureModFolders(
+    ensureModFolders();
+    // Global holder outlives every popup, so closing the menu cannot leave a dangling listener
+    static auto* holder = new async::TaskHolder<file::PickResult>();
+
+    file::FilePickOptions options;
+    if (kind == MediaKind::Image) {
+        options.filters = { { "Image Files", { "*.png", "*.jpg", "*.jpeg" } } };
+    }
+    else {
+        options.filters = { { "Audio Files", { "*.mp3", "*.wav", "*.ogg", "*.flac" } } };
+    }
+
+    holder->spawn(
+        file::pick(file::PickMode::OpenFile, std::move(options)),
+        [kind](file::PickResult result) {
+            if (!result.isOk()) {
+                notify("File picker failed.", NotificationIcon::Error);
+                return;
+            }
+            auto picked = result.unwrap();
+            if (!picked) return;
+            auto path = picked->toStdPath().unwrapOr(sfs::path{});
+            importFile(path, kind);
+        }
+    );
+}
+
+// ---------------------------------------------------------------- UI helpers
+
+CCMenu* createMenu(CCSize const& size) {
+    auto menu = CCMenu::create();
+    menu->setPosition({ 0.f, 0.f });
+    menu->setContentSize(size);
+    return menu;
+}
+
+CCMenuItemSpriteExtra* addButton(
+    CCMenu* menu, char const* text, CCPoint const& position, float scale,
+    geode::Function<void()> action, char const* background = "GJ_button_01.png"
+) {
+    auto sprite = ButtonSprite::create(text, "goldFont.fnt", background, .8f);
+    sprite->setScale(scale);
+    auto button = CCMenuItemExt::createSpriteExtra(
+        sprite,
+        [action = std::move(action)](CCMenuItemSpriteExtra*) mutable { action(); }
+    );
+    button->setPosition(position);
+    menu->addChild(button);
+    return button;
+}
+
+// ---------------------------------------------------------------- Name popup
+
+class NamePopup : public geode::Popup {
+protected:
+    TextInput* m_input = nullptr;
+    geode::Function<void(std::string)> m_done;
+
+    bool init(char const* title, std::string const& initial, geode::Function<void(std::string)> done) {
+        if (!Popup::init(280.f, 140.f)) return false;
+        m_done = std::move(done);
+        this->setTitle(title);
+
+        m_input = TextInput::create(220.f, "Enter slot name...");
+        m_input->setCommonFilter(CommonFilter::Any);
+        m_input->setMaxCharCount(24);
+        m_input->setString(initial);
+        m_input->setPosition({ 140.f, 78.f });
+        m_mainLayer->addChild(m_input);
+
+        auto menu = createMenu(m_size);
+        m_mainLayer->addChild(menu);
+        addButton(menu, "Confirm", { 140.f, 30.f }, .75f, [this] {
+            std::string value = m_input->getString();
+            auto done = std::move(m_done);
+            this->onClose(nullptr);
+            if (done) done(std::move(value));
+        });
+        return true;
+    }
+
+public:
+    static NamePopup* create(
+        char const* title, std::string const& initial, geode::Function<void(std::string)> done
+    ) {
+        auto popup = new NamePopup();
+        if (popup->init(title, initial, std::move(done))) {
+            popup->autorelease();
+            return popup;
+        }
+        delete popup;
+        return nullptr;
+    }
+};
+
+// ---------------------------------------------------------------- Slot manager
+
+class SlotManagerPopup : public geode::Popup {
+protected:
+    ScrollLayer* m_scroll = nullptr;
+    CCLabelBMFont* m_empty = nullptr;
+
+    bool init() override {
+        if (!Popup::init(400.f, 260.f)) return false;
+        this->setTitle("Saved Explosion Slots");
+
+        m_scroll = ScrollLayer::create(CCSize{ 370.f, 165.f });
+        m_scroll->ignoreAnchorPointForPosition(false);
+        m_scroll->setAnchorPoint({ .5f, .5f });
+        m_scroll->setPosition({ 200.f, 138.f });
+        m_mainLayer->addChild(m_scroll);
+
+        m_empty = CCLabelBMFont::create("No saved slots yet", "bigFont.fnt");
+        m_empty->setScale(.45f);
+        m_empty->setPosition({ 200.f, 138.f });
+        m_mainLayer->addChild(m_empty);
+
+        auto menu = createMenu(m_size);
+        m_mainLayer->addChild(menu);
+        addButton(menu, "+ Save Slot", { 200.f, 30.f }, .7f, [this] { this->promptSave(); });
+
+        this->rebuild();
+        return true;
+    }
+
+    // Deferred so a row is never destroyed while its own button is running
+    void rebuildLater() {
+        queueInMainThread([self = Ref<SlotManagerPopup>(this)] {
+            if (self->getParent()) self->rebuild();
+        });
+    }
+
+    void rebuild() {
+        auto content = m_scroll->m_contentLayer;
+        content->removeAllChildren();
+
+        auto slots = loadSlots();
+        m_empty->setString(slots ? "No saved slots yet" : "slots.json is unreadable");
+        m_empty->setVisible(!slots || slots->empty());
+        if (!slots) return;
+
+        constexpr float rowHeight = 44.f;
+        float height = std::max(165.f, rowHeight * slots->size());
+        content->setContentSize({ 370.f, height });
+
+        float y = height - rowHeight;
+        for (auto const& slot : *slots) {
+            this->addRow(content, slot, y);
+            y -= rowHeight;
+        }
+        content->setPositionY(165.f - height);
+    }
+
+    void addRow(CCNode* content, Slot const& slot, float y) {
+        auto back = CCLayerColor::create({ 0, 0, 0, 80 }, 366.f, 40.f);
+        back->setPosition({ 2.f, y + 2.f });
+        content->addChild(back);
+
+        auto contents = slot.useModVariant
+            ? fmt::format("Mod Variant #{}", slot.variantIndex)
+            : slot.imageFile;
+        auto title = fmt::format("{} - {}", slot.name, contents);
+
+        auto name = CCLabelBMFont::create(title.c_str(), "bigFont.fnt");
+        name->setAnchorPoint({ 0.f, .5f });
+        name->limitLabelWidth(170.f, .4f, .1f);
+        name->setPosition({ 8.f, 27.f });
+        back->addChild(name);
+
+        auto sound = slot.audioFile.empty()
+            ? std::string("Sound: Default")
+            : fmt::format("Sound: {}", slot.audioFile);
+        auto info = CCLabelBMFont::create(sound.c_str(), "chatFont.fnt");
+        info->setAnchorPoint({ 0.f, .5f });
+        info->limitLabelWidth(170.f, .55f, .1f);
+        info->setColor({ 180, 220, 255 });
+        info->setPosition({ 8.f, 11.f });
+        back->addChild(info);
+
+        auto menu = createMenu({ 366.f, 40.f });
+        back->addChild(menu);
+
+        addButton(menu, "Load", { 210.f, 20.f }, .5f, [slot] {
+            if (applySlot(slot)) {
+                refreshMainPopup();
+                notify("Slot loaded!", NotificationIcon::Success);
+            }
+            else {
+                notify("Slot files are missing or unreadable.", NotificationIcon::Error);
+            }
+        });
+        addButton(menu, "Rename", { 268.f, 20.f }, .5f, [this, id = slot.id, current = slot.name] {
+            this->promptRename(id, current);
+        }, "GJ_button_02.png");
+        addButton(menu, "Delete", { 333.f, 20.f }, .5f, [this, id = slot.id] {
+            this->confirmDelete(id);
+        }, "GJ_button_06.png");
+    }
+
+    void promptSave() {
+        auto slots = loadSlots();
+        if (!slots) {
+            notify("slots.json is unreadable.", NotificationIcon::Error);
+            return;
+        }
+        auto initial = fmt::format("Slot {}", nextSlotId(*slots));
+        auto popup = NamePopup::create(
+            "Save Slot", initial,
+            [self = Ref<SlotManagerPopup>(this)](std::string name) {
+                if (saveCurrentAsSlot(std::move(name))) {
+                    notify("Slot saved!", NotificationIcon::Success);
+                    self->rebuildLater();
+                }
+                else {
+                    notify("Could not save the slot.", NotificationIcon::Error);
+                }
+            }
+        );
+        if (popup) popup->show();
+    }
+
+    void promptRename(int id, std::string const& current) {
+        auto popup = NamePopup::create(
+            "Rename Slot", current,
+            [self = Ref<SlotManagerPopup>(this), id](std::string name) {
+                if (name.empty()) return;
+                auto slots = loadSlots();
+                if (!slots) return;
+                for (auto& slot : *slots) {
+                    if (slot.id == id) slot.name = name;
+                }
+                if (storeSlots(*slots)) self->rebuildLater();
+                else notify("Could not rename the slot.", NotificationIcon::Error);
+            }
+        );
+        if (popup) popup->show();
+    }
+
+    void confirmDelete(int id) {
+        ensureModFolders();
+        createQuickPopup(
+            "Delete Slot",
+            "Are you sure you want to delete this slot?",
+            "Cancel", "Delete",
+            [self = Ref<SlotManagerPopup>(this), id](FLAlertLayer*, bool confirmed) {
+                if (!confirmed) return;
+                auto slots = loadSlots();
+                if (!slots) return;
+                std::erase_if(*slots, [id](Slot const& slot) { return slot.id == id; });
+                if (!storeSlots(*slots)) {
+                    notify("Could not delete the slot.", NotificationIcon::Error);
+                    return;
+                }
+                std::error_code ec;
+                sfs::remove_all(slotDir(id), ec);
+                if (ec) log::warn("Cannot remove slot folder: {}", ec.message());
+                self->rebuildLater();
+            }
+        );
+    }
+
+public:
+    static SlotManagerPopup* create() {
+        auto popup = new SlotManagerPopup();
+        if (popup->init()) {
+            popup->autorelease();
+            return popup;
+        }
+        delete popup;
+        return nullptr;
+    }
+};
+
+// ---------------------------------------------------------------- Guide popup
+
+class GuidePopup : public geode::Popup {
+protected:
+    bool init() override {
+        if (!Popup::init(390.f, 260.f)) return false;
+        this->setTitle("How To Use");
+
+        std::string guide =
+            "## Variants\n"
+            "Use the <cy>arrow buttons</c> to pick one of <cg>20 built-in variants</c>.\n\n"
+            "## File Picker\n"
+            "- <cg>Select Image</c>: PNG, JPG, JPEG\n"
+            "- <cg>Select Audio</c>: MP3, WAV, OGG, FLAC\n\n"
+            "## Manual Folder\n"
+            "- <cg>Open Folder</c> or <cg>Copy Path</c>\n"
+            "- Add your files to <cb>Custom Explosion</c>\n"
+            "- Press <cg>Scan / Refresh</c>\n\n"
+            "## Slots\n"
+            "Open <cb>Slot Manager</c> to save, load, rename or delete setups. "
+            "<cr>Loading a slot replaces the files in the custom folder.</c>\n\n"
+            "## Reset\n"
+            "<cg>Reset Default</c> restores Variant #1 and the default sound without deleting files.";
+
+        auto area = MDTextArea::create(guide, CCSize{ 355.f, 200.f });
+        area->ignoreAnchorPointForPosition(false);
+        area->setAnchorPoint({ .5f, .5f });
+        area->setPosition({ 195.f, 115.f });
+        m_mainLayer->addChild(area);
+        return true;
+    }
+
+public:
+    static GuidePopup* create() {
+        auto popup = new GuidePopup();
+        if (popup->init()) {
+            popup->autorelease();
+            return popup;
+        }
+        delete popup;
+        return nullptr;
+    }
+};
+
+// ---------------------------------------------------------------- Main popup
+
+class MainExplosionPopup : public geode::Popup {
+protected:
+    static inline MainExplosionPopup* s_instance = nullptr;
+    CCLabelBMFont* m_status = nullptr;
+    CCLabelBMFont* m_sound = nullptr;
+    CCLabelBMFont* m_variant = nullptr;
+
+    bool init() override {
+        if (!Popup::init(420.f, 280.f)) return false;
+        s_instance = this;
+        this->setTitle("Custom Death Explosion");
+
+        m_status = CCLabelBMFont::create("", "bigFont.fnt");
+        m_status->setPosition({ 210.f, 236.f });
+        m_mainLayer->addChild(m_status);
+
+        m_sound = CCLabelBMFont::create("", "chatFont.fnt");
+        m_sound->setPosition({ 210.f, 219.f });
+        m_mainLayer->addChild(m_sound);
+
+        m_variant = CCLabelBMFont::create("", "goldFont.fnt");
+        m_variant->setPosition({ 210.f, 188.f });
+        m_mainLayer->addChild(m_variant);
+
+        auto menu = createMenu(m_size);
+        m_mainLayer->addChild(menu);
+
+        for (int direction : { -1, 1 }) {
+            auto arrow = CCSprite::createWithSpriteFrameName("GJ_arrow_01_001.png");
+            arrow->setScale(.6f);
+            arrow->setFlipX(direction > 0);
+            auto button = CCMenuItemExt::createSpriteExtra(
+                arrow,
+                [this, direction](CCMenuItemSpriteExtra*) {
+                    int next = (currentVariant() - 1 + direction + VARIANT_COUNT) % VARIANT_COUNT + 1;
+                    setVariant(next);
+                    setVariantForced(true);
+                    this->refresh();
+                }
+            );
+            button->setPosition({ 210.f + direction * 105.f, 188.f });
+            menu->addChild(button);
+        }
+
+        addButton(menu, "Select Image", { 135.f, 146.f }, .65f, [] { pickMedia(MediaKind::Image); });
+        addButton(menu, "Select Audio", { 285.f, 146.f }, .65f, [] { pickMedia(MediaKind::Audio); });
+
+        addButton(menu, "Open Folder", { 135.f, 113.f }, .65f, [] {
+            ensureModFolders();
+            if (!file::openFolder(asp::fs::Path::fromStdPath(customDir()).view())) {
+                notify("Cannot open folder here. Use Copy Path.", NotificationIcon::Warning);
+            }
+        }, "GJ_button_02.png");
+        addButton(menu, "Copy Path", { 285.f, 113.f }, .65f, [] {
+            ensureModFolders();
+            auto path = toUtf8(customDir());
+            if (geode::utils::clipboard::write(path)) {
+                notify("Path copied!", NotificationIcon::Info);
+            }
+            else {
+                notify("Could not copy the path.", NotificationIcon::Error);
+            }
+        }, "GJ_button_02.png");
+
+        addButton(menu, "Scan / Refresh", { 80.f, 79.f }, .55f, [this] {
+            setVariantForced(false);
+            setDefaultAudioForced(false);
+            this->refresh();
+            notify("Folder scanned!", NotificationIcon::Info);
+        }, "GJ_button_04.png");
+        addButton(menu, "Slot Manager", { 210.f, 79.f }, .55f, [] {
+            if (auto popup = SlotManagerPopup::create()) popup->show();
+        }, "GJ_button_04.png");
+        addButton(menu, "Reset Default", { 340.f, 79.f }, .55f, [this] {
+            setVariant(1);
+            setVariantForced(true);
+            setDefaultAudioForced(true);
+            this->refresh();
+            notify("Restored defaults.", NotificationIcon::Success);
+        }, "GJ_button_06.png");
+
+        addButton(menu, "TEST EXPLOSION", { 210.f, 35.f }, .8f, [this] {
+            auto scan = scanCustomFolder();
+            this->refresh();
+            spawnExplosion(m_mainLayer, { 210.f, 145.f }, 100, scan);
+            playExplosionSound(scan);
+        });
+
+        auto infoSprite = CCSprite::createWithSpriteFrameName("GJ_infoIcon_001.png");
+        auto infoButton = CCMenuItemExt::createSpriteExtra(
+            infoSprite,
+            [](CCMenuItemSpriteExtra*) {
+                if (auto popup = GuidePopup::create()) popup->show();
+            }
+        );
+        infoButton->setPosition({ 400.f, 260.f });
+        menu->addChild(infoButton);
+
+        this->refresh();
+        return true;
+    }
+
+public:
+    ~MainExplosionPopup() override {
+        if (s_instance == this) s_instance = nullptr;
+    }
+
+    static MainExplosionPopup* instance() { return s_instance; }
+
+    void refresh() {
+        auto scan = scanCustomFolder();
+
+        std::string status;
+        if (auto image = activeImage(scan)) {
+            status = fmt::format("Active: Custom ({})", toUtf8(image->filename()));
+        }
+        else {
+            status = fmt::format("Active: Mod Variant #{}", currentVariant());
+        }
+        m_status->setString(status.c_str());
+        m_status->limitLabelWidth(370.f, .45f, .1f);
+
+        std::string sound = "Sound: Default";
+        if (auto audio = activeAudio(scan)) {
+            sound = fmt::format("Sound: {}", toUtf8(audio->filename()));
+        }
+        m_sound->setString(sound.c_str());
+        m_sound->limitLabelWidth(370.f, .65f, .1f);
+
+        auto variant = fmt::format("Variant {} / {}", currentVariant(), VARIANT_COUNT);
+        m_variant->setString(variant.c_str());
+        m_variant->setScale(.65f);
+    }
+
+    static MainExplosionPopup* create() {
+        auto popup = new MainExplosionPopup();
+        if (popup->init()) {
+            popup->autorelease();
+            return popup;
+        }
+        delete popup;
+        return nullptr;
+    }
+};
+
+void refreshMainPopup() {
+    if (auto popup = MainExplosionPopup::instance()) popup->refresh();
+}
+
+// ---------------------------------------------------------------- Gameplay state
+
+bool s_exploded = false;
+bool s_hidPlayer1 = false;
+bool s_hidPlayer2 = false;
+
+bool isMainPlayer(PlayerObject* player) {
+    auto playLayer = PlayLayer::get();
+    return playLayer && (player == playLayer->m_player1 || player == playLayer->m_player2);
+}
+
+} // namespace
+
+$on_mod(Loaded) {
+    ensureModFolders();
+}
+
+// ---------------------------------------------------------------- Hooks
+
+class $modify(ExplosionMenuLayer, MenuLayer) {
+    bool init() {
+        if (!MenuLayer::init()) return false;
+
+        auto menu = this->getChildByID("bottom-menu");
+        if (!menu) return true;
+
+        CCSprite* icon = modSprite("btn_icon.png");
+        if (!icon) icon = CCSprite::createWithSpriteFrameName("GJ_optionsBtn02_001.png");
+        if (!icon) return true;
+        fitSprite(icon, 46.f);
+
+        // Fixed-size holder keeps the layout consistent for any source resolution
+        auto holder = CCNode::create();
+        holder->setContentSize({ 48.f, 48.f });
+        holder->setAnchorPoint({ .5f, .5f });
+        icon->setPosition({ 24.f, 24.f });
+        holder->addChild(icon);
+
+        auto button = CCMenuItemExt::createSpriteExtra(
+            holder,
+            [](CCMenuItemSpriteExtra*) {
+                if (auto popup = MainExplosionPopup::create()) popup->show();
+            }
+        );
+        button->setID("explosion-button"_spr);
+        menu->addChild(button);
+        menu->updateLayout();
+        return true;
+    }
+};
+
+class $modify(ExplosionPlayerObject, PlayerObject) {
+    // Suppresses the vanilla explosion so only the custom one is visible
+    void playDeathEffect() {
+        if (isMainPlayer(this)) return;
+        PlayerObject::playDeathEffect();
+    }
+
+    void playerDestroyed(bool p0) {
+        PlayerObject::playerDestroyed(p0);
+
+        auto pl = PlayLayer::get();
+        if (!pl) return;
+        if (!(this == pl->m_player1 || this == pl->m_player2)) return;
+        if (p0) return;
+
+        this->setVisible(false);
+        if (this == pl->m_player1) s_hidPlayer1 = true;
+        else s_hidPlayer2 = true;
+
+        if (s_exploded) return;
+        s_exploded = true;
+
+        CCNode* parent = this->getParent();
+        CCPoint position = this->getPosition();
+        // A batch node only accepts sprites sharing its texture, so climb above it
+        while (parent && typeinfo_cast<CCSpriteBatchNode*>(parent)) {
+            auto world = parent->convertToWorldSpace(position);
+            parent = parent->getParent();
+            if (parent) position = parent->convertToNodeSpace(world);
+        }
+        if (!parent) return;
+
+        auto scan = scanCustomFolder();
+        spawnExplosion(parent, position, 1000, scan);
+        playExplosionSound(scan);
+    }
+};
+
+class $modify(ExplosionPlayLayer, PlayLayer) {
+    void resetLevel() {
+        PlayLayer::resetLevel();
+        s_exploded = false;
+        if (s_hidPlayer1 && m_player1) m_player1->setVisible(true);
+        if (s_hidPlayer2 && m_player2) m_player2->setVisible(true);
+        s_hidPlayer1 = false;
+        s_hidPlayer2 = false;
+    }
+};
