@@ -1,25 +1,33 @@
 {
-    "geode": "6.0.0",
-    "gd": {
-        "win": "2.2091",
-        "android": "2.2091",
-        "mac": "2.2091",
-        "ios": "2.2091"
-    },
-    "id": "scientistrevealthehi.customexplosion",
-    "name": "Custom Death Explosion",
-    "version": "v1.0.0",
-    "developer": "Awelly",
-    "description": "Replace the player death explosion with 20 exclusive built-in mod variants or your own custom images (PNG/JPG) and audio (MP3/WAV/OGG/FLAC), complete with a Save/Load/Rename/Delete Slot Manager.",
-    "dependencies": {
-        "geode.node-ids": ">=v1.20.0"
-    },
-    "resources": {
-        "sprites": [
-            "resources/*.png"
-        ],
-        "files": [
-            "resources/*.ogg"
-        ]
-    }
+	"geode": "6.0.0",
+	"gd": {
+		"win": "2.2091",
+		"android": "2.2091",
+		"mac": "2.2091",
+		"ios": "2.2091"
+	},
+	"id": "scientistrevealthehi.customexplosion",
+	"name": "Custom Death Explosion",
+	"version": "v1.0.0",
+	"developer": "Awelly",
+	"description": "Replace the player death explosion with 20 exclusive built-in mod variants or your own custom image",
+	"dependencies": {
+		"geode.node-ids": ">=v1.20.0"
+	},
+	"resources": {
+		"sprites": [
+			"resources/*.png"
+		],
+		"files": [
+			"resources/*.ogg"
+		]
+	},
+	"tags": [
+		"customization",
+		"cosmetic",
+		"interface"
+	],
+	"links": {
+		"source": "https://github.com/Crowm191/CustomDeathExplosion"
+	}
 }
